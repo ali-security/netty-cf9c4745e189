@@ -25,6 +25,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 
 import static io.netty.handler.codec.http2.Http2TestUtil.newTestEncoder;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -72,6 +73,37 @@ public class DefaultHttp2HeadersEncoderTest {
                 }
             }
         });
+    }
+
+    @Test
+    public void manyTableSizeChangesShouldNotAccumulate() throws Http2Exception {
+        // Simulates a peer that keeps sending SETTINGS frames with a changing SETTINGS_HEADER_TABLE_SIZE without
+        // ever triggering a HEADERS frame. The pending dynamic table size updates must be coalesced and not buffered.
+        for (int i = 0; i < 10000; i++) {
+            encoder.maxHeaderTableSize(100);
+            encoder.maxHeaderTableSize(200);
+        }
+        assertEquals(200, encoder.configuration().maxHeaderTableSize());
+
+        ByteBuf buf = Unpooled.buffer();
+        try {
+            encoder.encodeHeaders(3 /* randomly chosen */, EmptyHttp2Headers.INSTANCE, buf);
+            // Only the minimum (100) and the final (200) table size updates are emitted.
+            // 100 -> 0x3f 0x45, 200 -> 0x3f 0xa9 0x01
+            assertEquals(5, buf.readableBytes());
+            assertEquals(0x3f, buf.readUnsignedByte());
+            assertEquals(0x45, buf.readUnsignedByte());
+            assertEquals(0x3f, buf.readUnsignedByte());
+            assertEquals(0xa9, buf.readUnsignedByte());
+            assertEquals(0x01, buf.readUnsignedByte());
+
+            // Once flushed, no further table size update is emitted.
+            buf.clear();
+            encoder.encodeHeaders(5 /* randomly chosen */, EmptyHttp2Headers.INSTANCE, buf);
+            assertEquals(0, buf.readableBytes());
+        } finally {
+            buf.release();
+        }
     }
 
     private static Http2Headers headers() {
